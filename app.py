@@ -1,9 +1,10 @@
 import os
 import re
 import secrets
-import smtplib
+import html
+import time
+from collections import defaultdict, deque
 from datetime import datetime, timezone
-from email.message import EmailMessage
 from email_validator import validate_email, EmailNotValidError
 from io import BytesIO
 from pathlib import Path
@@ -37,15 +38,44 @@ elif DATABASE_URL.startswith("postgresql://"):
 engine = create_engine(
     DATABASE_URL,
     pool_pre_ping=True,
-    connect_args={"check_same_thread": False} if DATABASE_URL.startswith("sqlite") else {},
+    pool_recycle=300,
+    connect_args=( {"check_same_thread": False, "timeout": 15} if DATABASE_URL.startswith("sqlite") else {"connect_timeout": 10, "keepalives": 1, "keepalives_idle": 30} ),
 )
 Session = sessionmaker(bind=engine, autoflush=False, autocommit=False)
 
-app = FastAPI(title="AquaForma API", version="2.0.0")
-origins = [x.strip() for x in os.getenv("ALLOWED_ORIGINS", "*").split(",") if x.strip()]
+app = FastAPI(title="AquaForma API", version="2.1.0")
+_login_attempts = defaultdict(deque)
+_api_attempts = defaultdict(deque)
+
+@app.middleware("http")
+async def request_rate_limit(request: Request, call_next):
+    ip = request.client.host if request.client else "unknown"
+    now = time.monotonic()
+    path = request.url.path
+    if path == "/api/admin/verify":
+        attempts = _login_attempts[ip]
+        while attempts and now - attempts[0] > 300:
+            attempts.popleft()
+        if len(attempts) >= 10:
+            from fastapi.responses import JSONResponse
+            return JSONResponse(status_code=429, content={"detail": "Too many failed login attempts. Try again in five minutes."})
+        response = await call_next(request)
+        if response.status_code == 401:
+            attempts.append(now)
+        return response
+    if request.method == "POST" and path.startswith("/api/") and path != "/api/stripe/webhook":
+        attempts = _api_attempts[(ip, path)]
+        while attempts and now - attempts[0] > 60:
+            attempts.popleft()
+        if len(attempts) >= 30:
+            from fastapi.responses import JSONResponse
+            return JSONResponse(status_code=429, content={"detail": "Too many requests. Please wait a minute and try again."})
+        attempts.append(now)
+    return await call_next(request)
+origins = [x.strip().rstrip("/") for x in os.getenv("ALLOWED_ORIGINS", "").split(",") if x.strip()]
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"] if "*" in origins else origins,
+    allow_origins=origins,
     allow_credentials=False,
     allow_methods=["GET", "POST", "PATCH", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type", "Stripe-Signature"],
@@ -59,6 +89,9 @@ ALLOWED_UPLOAD_TYPES = {
 }
 STRIPE_MAX_ONLINE_AMOUNT_CENTS = int(os.getenv("STRIPE_MAX_ONLINE_AMOUNT_CENTS", "50000"))
 FRONTEND_URL = os.getenv("FRONTEND_URL", "https://aquaforma-site.onrender.com").rstrip("/")
+RESEND_API_KEY = os.getenv("RESEND_API_KEY", "").strip()
+OWNER_EMAIL = os.getenv("OWNER_EMAIL", "").strip()
+EMAIL_FROM = os.getenv("EMAIL_FROM", "AquaForma <onboarding@resend.dev>").strip()
 GROUP_COURSE_PRICE_CENTS = int(os.getenv("GROUP_COURSE_PRICE_EUR", "2500")) * 100
 PRIVATE_COURSE_PRICE_CENTS = int(os.getenv("PRIVATE_COURSE_PRICE_EUR", "5000")) * 100
 
@@ -166,6 +199,9 @@ class InvoiceRequest(Base):
     quantity: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     message: Mapped[str] = mapped_column(Text, nullable=False, default="")
     status: Mapped[str] = mapped_column(String(30), nullable=False, default="new")
+    company_name: Mapped[str] = mapped_column(String(180), nullable=False, default="")
+    billing_address: Mapped[str] = mapped_column(String(500), nullable=False, default="")
+    vat_number: Mapped[str] = mapped_column(String(80), nullable=False, default="")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
 
 
@@ -178,7 +214,20 @@ class Payment(Base):
     currency: Mapped[str] = mapped_column(String(3), nullable=False, default="EUR")
     customer_email: Mapped[str] = mapped_column(String(254), nullable=False)
     status: Mapped[str] = mapped_column(String(30), nullable=False, default="pending")
+    customer_name: Mapped[str] = mapped_column(String(160), nullable=False, default="")
+    stripe_payment_intent: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    related_type: Mapped[str] = mapped_column(String(40), nullable=False, default="product")
+    related_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    paid_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
+
+
+class StripeWebhookEvent(Base):
+    __tablename__ = "stripe_webhook_events"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    event_id: Mapped[str] = mapped_column(String(255), unique=True, nullable=False, index=True)
+    event_type: Mapped[str] = mapped_column(String(100), nullable=False)
+    processed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
 
 
 Base.metadata.create_all(engine)
@@ -188,6 +237,16 @@ with engine.begin() as connection:
         enquiry_columns = {column["name"] for column in inspect(engine).get_columns("enquiries")}
         if "status" not in enquiry_columns:
             connection.execute(text("ALTER TABLE enquiries ADD COLUMN status VARCHAR(30) NOT NULL DEFAULT 'new'"))
+    migrations = {
+        "invoice_requests": {"company_name": "VARCHAR(180) NOT NULL DEFAULT ''", "billing_address": "VARCHAR(500) NOT NULL DEFAULT ''", "vat_number": "VARCHAR(80) NOT NULL DEFAULT ''"},
+        "payments": {"customer_name": "VARCHAR(160) NOT NULL DEFAULT ''", "stripe_payment_intent": "VARCHAR(255)", "related_type": "VARCHAR(40) NOT NULL DEFAULT 'product'", "related_id": "INTEGER", "paid_at": "TIMESTAMP WITH TIME ZONE"},
+    }
+    for table_name, columns_to_add in migrations.items():
+        if table_name in inspect(engine).get_table_names():
+            existing = {column["name"] for column in inspect(engine).get_columns(table_name)}
+            for column_name, column_type in columns_to_add.items():
+                if column_name not in existing:
+                    connection.exec_driver_sql(f"ALTER TABLE {table_name} ADD COLUMN {column_name} {column_type}")
 
 # ---------------------------------------------------------------------------
 # Schemas and helpers
@@ -221,6 +280,9 @@ class InvoiceRequestCreate(BaseModel):
     name: str = Field(min_length=2, max_length=160)
     email: EmailStr
     phone: str = Field(default="", max_length=60)
+    company_name: str = Field(default="", max_length=180)
+    billing_address: str = Field(default="", max_length=500)
+    vat_number: str = Field(default="", max_length=80)
     quantity: int = Field(default=1, ge=1, le=100)
     message: str = Field(default="", max_length=3000)
 
@@ -228,6 +290,7 @@ class InvoiceRequestCreate(BaseModel):
 class CheckoutRequest(BaseModel):
     quantity: int = Field(default=1, ge=1, le=10)
     email: EmailStr
+    name: str = Field(default="", max_length=160)
 
 
 class ProductCreate(BaseModel):
@@ -339,28 +402,29 @@ def notify_telegram(item: Contact, enquiry_id: int) -> None:
         print(f"Telegram notification failed for enquiry #{enquiry_id}: {type(exc).__name__}")
 
 
-def notify_email(item: Contact, enquiry_id: int) -> None:
-    host, user, password, recipient = (
-        os.getenv(k, "").strip() for k in ("SMTP_HOST", "SMTP_USER", "SMTP_PASSWORD", "MAIL_TO")
-    )
-    if not all((host, user, password, recipient)):
+# ---------------------------------------------------------------------------
+# Transactional email (Resend HTTPS API). Failures never affect saved records.
+# ---------------------------------------------------------------------------
+def send_transactional_emails(kind: str, record_id: int, customer_email: str, customer_name: str, details: dict) -> None:
+    if not RESEND_API_KEY:
         return
-    try:
-        msg = EmailMessage()
-        msg["Subject"] = f"Website enquiry #{enquiry_id}"
-        msg["From"] = os.getenv("MAIL_FROM", user).strip() or user
-        msg["To"] = recipient
-        msg.set_content(
-            f"Name: {item.name}\nEmail: {item.email}\nLocation: {item.country or 'Not provided'}\n"
-            f"Project type: {item.project_type}\nLanguage: {item.language}\n\n{item.message}"
-        )
-        port = int(os.getenv("SMTP_PORT", "587"))
-        with smtplib.SMTP(host, port, timeout=10) as server:
-            server.starttls()
-            server.login(user, password)
-            server.send_message(msg)
-    except Exception as exc:
-        print(f"Email notification failed for enquiry #{enquiry_id}: {type(exc).__name__}")
+    safe = {str(k): html.escape(str(v if v not in (None, "") else "Not provided")) for k, v in details.items()}
+    rows = "".join(f"<tr><td style=\"padding:9px;border-bottom:1px solid #e8e5df;color:#777\">{html.escape(k)}</td><td style=\"padding:9px;border-bottom:1px solid #e8e5df\">{v}</td></tr>" for k, v in safe.items())
+    label = {"waterfall": "Waterfall project application", "consultation": "Consultation request", "product": "Product order", "course": "Course registration", "invoice": "Invoice request", "contact": "General enquiry"}.get(kind, "Website request")
+    when = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    body = f"""<div style=\"background:#f4f2ed;padding:32px 12px;font-family:Arial,sans-serif;color:#202522\"><div style=\"max-width:620px;margin:auto;background:#fff;padding:32px;border:1px solid #e6e2da\"><p style=\"letter-spacing:4px;color:#8a9b8e;font-size:12px\">AQUAFORMA</p><h2 style=\"font-weight:500\">{label}</h2><p>Reference <b>#{record_id}</b> · {when}</p><table style=\"width:100%;border-collapse:collapse;font-size:14px\">{rows}</table><p style=\"margin-top:28px;color:#777;font-size:12px\">AquaForma · Water architecture & landscape design</p></div></div>"""
+    messages = []
+    if OWNER_EMAIL:
+        messages.append({"from": EMAIL_FROM, "to": [OWNER_EMAIL], "subject": f"AquaForma · {label} #{record_id}", "html": body, "reply_to": customer_email})
+    if customer_email:
+        customer_html = body.replace(f"<h2 style=\"font-weight:500\">{label}</h2>", f"<h2 style=\"font-weight:500\">Thank you, {html.escape(customer_name or 'there')}</h2><p>We have received your {label.lower()} (#{record_id}). Our team will review the details and contact you.</p>")
+        messages.append({"from": EMAIL_FROM, "to": [customer_email], "subject": f"AquaForma received your request · #{record_id}", "html": customer_html})
+    for message in messages:
+        try:
+            response = httpx.post("https://api.resend.com/emails", headers={"Authorization": f"Bearer {RESEND_API_KEY}", "Content-Type": "application/json"}, json=message, timeout=10.0)
+            response.raise_for_status()
+        except Exception as exc:
+            print(f"Resend delivery failed for {kind} #{record_id}: {type(exc).__name__}")
 
 
 # ---------------------------------------------------------------------------
@@ -369,6 +433,11 @@ def notify_email(item: Contact, enquiry_id: int) -> None:
 @app.get("/")
 def root():
     return {"service": "AquaForma API", "status": "ok", "docs": "/docs"}
+
+
+@app.get("/health/live")
+def health_live():
+    return {"status": "alive"}
 
 
 @app.get("/health")
@@ -399,7 +468,7 @@ def contact(payload: Contact):
     finally:
         db.close()
     notify_telegram(payload, enquiry_id)
-    notify_email(payload, enquiry_id)
+    send_transactional_emails("contact", enquiry_id, str(payload.email), payload.name, {"Name": payload.name, "Email": payload.email, "Country": payload.country, "Project type": payload.project_type, "Language": payload.language, "Message": payload.message})
     return {"ok": True, "id": enquiry_id, "message": "Enquiry received"}
 
 
@@ -478,6 +547,7 @@ async def create_application(
         raise HTTPException(status_code=500, detail="Could not save application")
     finally:
         db.close()
+    send_transactional_emails("waterfall", application_id, email, f"{first_name} {last_name}", {"Name": f"{first_name} {last_name}", "Email": email, "Phone": phone, "Address": address, "Country / city": country_city, "Investor type": investor_type, "Location": location_type, "Waterfall": waterfall_type, "Budget": budget, "Timeline": timeline, "Additional information": additional_info})
     return {"ok": True, "id": application_id, "message": "Application received"}
 
 
@@ -511,6 +581,7 @@ def enroll_course(payload: CourseRequest):
         raise HTTPException(status_code=500, detail="Could not save course request")
     finally:
         db.close()
+    send_transactional_emails("course", enrollment_id, str(payload.email), payload.name, {"Name": payload.name, "Email": payload.email, "Phone": payload.phone, "Course": payload.course, "Format": payload.course_format, "Fee": f"EUR {price / 100:.2f}", "Message": payload.message})
     return {"ok": True, "id": enrollment_id, "message": "Course request received. The team will contact you with invoice details."}
 
 
@@ -555,7 +626,7 @@ def create_product_checkout(product_id: int, payload: CheckoutRequest):
             })
         payment = Payment(
             product_id=product.id, amount_total=amount, currency=product.currency,
-            customer_email=str(payload.email), status="pending",
+            customer_email=str(payload.email), customer_name=payload.name.strip(), related_type="product", related_id=product.id, status="pending",
         )
         db.add(payment)
         db.commit()
@@ -573,9 +644,10 @@ def create_product_checkout(product_id: int, payload: CheckoutRequest):
                     "quantity": payload.quantity,
                 }],
                 customer_email=str(payload.email),
-                success_url=f"{FRONTEND_URL}/products.html?payment=success&session_id={{CHECKOUT_SESSION_ID}}",
-                cancel_url=f"{FRONTEND_URL}/products.html?payment=cancelled",
+                success_url=f"{FRONTEND_URL}/payment-result.html?result=success&session_id={{CHECKOUT_SESSION_ID}}",
+                cancel_url=f"{FRONTEND_URL}/payment-result.html?result=cancelled",
                 metadata={"payment_id": str(payment.id), "product_id": str(product.id)},
+                idempotency_key=f"aquaforma-checkout-{payment.id}",
             )
             payment.stripe_session_id = session_obj.id
             db.commit()
@@ -601,6 +673,7 @@ def create_invoice_request(payload: InvoiceRequestCreate):
         row = InvoiceRequest(
             product_id=product_id, product_name=payload.product_name.strip(),
             name=payload.name.strip(), email=str(payload.email), phone=payload.phone.strip(),
+            company_name=payload.company_name.strip(), billing_address=payload.billing_address.strip(), vat_number=payload.vat_number.strip(),
             quantity=payload.quantity, message=payload.message.strip(),
         )
         db.add(row)
@@ -615,6 +688,7 @@ def create_invoice_request(payload: InvoiceRequestCreate):
         raise HTTPException(status_code=500, detail="Could not save invoice request")
     finally:
         db.close()
+    send_transactional_emails("invoice", request_id, str(payload.email), payload.name, {"Name": payload.name, "Email": payload.email, "Phone": payload.phone, "Company": payload.company_name, "Billing address": payload.billing_address, "VAT number": payload.vat_number, "Product / service": payload.product_name, "Quantity": payload.quantity, "Message": payload.message})
     return {"ok": True, "id": request_id, "message": "Invoice request received"}
 
 
@@ -659,12 +733,27 @@ async def create_consultation(
         raise HTTPException(status_code=500, detail="Could not save consultation")
     finally:
         db.close()
+    send_transactional_emails("consultation", consultation_id, email, name, {"Name": name, "Email": email, "Phone": phone, "Question": question, "Attachment": file_info[0] if file_info else "None"})
     return {"ok": True, "id": consultation_id, "message": "Consultation request received"}
 
 
 # ---------------------------------------------------------------------------
 # Stripe webhook (payment status is changed only after Stripe confirms it)
 # ---------------------------------------------------------------------------
+@app.get("/api/payments/session/{session_id}")
+def payment_session_status(session_id: str):
+    if len(session_id) > 255 or not session_id.startswith("cs_"):
+        raise HTTPException(status_code=404, detail="Payment not found")
+    db = Session()
+    try:
+        payment = db.scalar(select(Payment).where(Payment.stripe_session_id == session_id))
+        if not payment:
+            raise HTTPException(status_code=404, detail="Payment not found")
+        return {"status": payment.status, "amount_total": payment.amount_total, "currency": payment.currency, "paid_at": payment.paid_at.isoformat() if payment.paid_at else None}
+    finally:
+        db.close()
+
+
 @app.post("/api/stripe/webhook")
 async def stripe_webhook(request: Request):
     webhook_secret = os.getenv("STRIPE_WEBHOOK_SECRET", "").strip()
@@ -676,22 +765,43 @@ async def stripe_webhook(request: Request):
         event = stripe.Webhook.construct_event(body, signature, webhook_secret)
     except Exception:
         raise HTTPException(status_code=400, detail="Invalid Stripe webhook signature")
-
-    event_type = event.get("type", "")
+    event_id, event_type = event.get("id"), event.get("type", "")
     session_obj = event.get("data", {}).get("object", {})
     session_id = session_obj.get("id")
-    if session_id:
-        db = Session()
-        try:
+    paid_notice = None
+    db = Session()
+    try:
+        if event_id and db.scalar(select(StripeWebhookEvent).where(StripeWebhookEvent.event_id == event_id)):
+            return {"received": True, "duplicate": True}
+        if session_id:
             payment = db.scalar(select(Payment).where(Payment.stripe_session_id == session_id))
             if payment:
-                if event_type == "checkout.session.completed" and session_obj.get("payment_status") == "paid":
+                if event_type in {"checkout.session.completed", "checkout.session.async_payment_succeeded"} and session_obj.get("payment_status") == "paid":
+                    was_paid = payment.status == "paid"
                     payment.status = "paid"
-                elif event_type in {"checkout.session.async_payment_failed", "checkout.session.expired"}:
-                    payment.status = "failed" if event_type.endswith("failed") else "expired"
-                db.commit()
-        finally:
-            db.close()
+                    payment.paid_at = payment.paid_at or datetime.now(timezone.utc)
+                    payment.stripe_payment_intent = session_obj.get("payment_intent")
+                    if not was_paid:
+                        product = db.get(Product, payment.product_id) if payment.product_id else None
+                        paid_notice = (payment.id, payment.customer_email, payment.customer_name, payment.amount_total, payment.currency, product.name if product else "AquaForma order", payment.stripe_session_id)
+                elif event_type == "checkout.session.completed":
+                    payment.status = "processing"
+                    payment.stripe_payment_intent = session_obj.get("payment_intent")
+                elif event_type == "checkout.session.async_payment_failed":
+                    payment.status = "failed"
+                elif event_type == "checkout.session.expired":
+                    payment.status = "expired"
+        if event_id:
+            db.add(StripeWebhookEvent(event_id=event_id, event_type=event_type))
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise HTTPException(status_code=500, detail="Could not process Stripe event; Stripe may retry")
+    finally:
+        db.close()
+    if paid_notice:
+        payment_id, customer_email, customer_name, amount, currency, product_name, stripe_session = paid_notice
+        send_transactional_emails("product", payment_id, customer_email, customer_name, {"Order": product_name, "Amount paid": f"{amount / 100:.2f} {currency.upper()}", "Stripe session": stripe_session, "Payment status": "Paid"})
     return {"received": True}
 
 
@@ -747,12 +857,15 @@ def admin_overview(admin: str = Depends(require_admin)):
             } for x in products],
             "invoice_requests": [{
                 "id": x.id, "product_id": x.product_id, "product_name": x.product_name,
-                "name": x.name, "email": x.email, "phone": x.phone, "quantity": x.quantity,
+                "name": x.name, "email": x.email, "phone": x.phone, "company_name": x.company_name,
+                "billing_address": x.billing_address, "vat_number": x.vat_number, "quantity": x.quantity,
                 "message": x.message, "status": x.status, "created_at": x.created_at.isoformat(),
             } for x in invoices],
             "payments": [{
                 "id": x.id, "product_id": x.product_id, "amount_total": x.amount_total,
-                "currency": x.currency, "customer_email": x.customer_email,
+                "currency": x.currency, "customer_email": x.customer_email, "customer_name": x.customer_name,
+                "stripe_session_id": x.stripe_session_id, "stripe_payment_intent": x.stripe_payment_intent,
+                "related_type": x.related_type, "related_id": x.related_id, "paid_at": x.paid_at.isoformat() if x.paid_at else None,
                 "status": x.status, "created_at": x.created_at.isoformat(),
             } for x in payments],
             "enquiries": [{

@@ -25,6 +25,9 @@ function renderProducts(){
           <div class="invoice-extra" hidden>
             <label>Full name<input name="name" maxlength="160"></label>
             <label>Phone / WhatsApp<input name="phone" maxlength="60"></label>
+            <label>Company name<input name="company_name" maxlength="180"></label>
+            <label>Billing address<input name="billing_address" maxlength="500"></label>
+            <label>VAT number<input name="vat_number" maxlength="80"></label>
             <label>Message<textarea name="message" rows="2" maxlength="3000"></textarea></label>
             <button class="secondary-button invoice-submit" type="button">Send invoice request</button>
           </div>
@@ -45,6 +48,7 @@ function renderProducts(){
       try{
         const response=await fetch(`${API_BASE_URL}/api/invoice-requests`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({
           product_id:product.id,product_name:product.name,name,email,phone:fd.get("phone")||"",
+          company_name:fd.get("company_name")||"",billing_address:fd.get("billing_address")||"",vat_number:fd.get("vat_number")||"",
           quantity:Number(fd.get("quantity")||1),message:fd.get("message")||""
         })});
         const data=await response.json().catch(()=>({}));
@@ -54,24 +58,11 @@ function renderProducts(){
       }catch(error){status.textContent=error.message;status.className="form-status error";}
       finally{invoiceButton.disabled=false;}
     });
-    form.addEventListener("submit",async event=>{
+    form.addEventListener("submit",event=>{
       event.preventDefault();
       const fd=new FormData(form);
-      const button=form.querySelector('button[type="submit"]');
-      button.disabled=true;button.textContent="Opening Stripe…";
-      try{
-        const response=await fetch(`${API_BASE_URL}/api/products/${product.id}/checkout`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({email:fd.get("email"),quantity:Number(fd.get("quantity")||1)})});
-        const data=await response.json().catch(()=>({}));
-        if(response.status===409&&data.detail?.code==="invoice_required"){
-          invoiceExtra.hidden=false;
-          status.textContent="This quantity is above the online payment limit. Please complete the invoice request below.";
-          status.className="form-status error";
-          button.disabled=false;button.textContent="Pay securely with Stripe ↗";
-          return;
-        }
-        if(!response.ok)throw new Error(typeof data.detail==="string"?data.detail:(data.detail?.message||"Checkout is unavailable."));
-        window.location.assign(data.checkout_url);
-      }catch(error){status.textContent=error.message;status.className="form-status error";button.disabled=false;button.textContent="Pay securely with Stripe ↗";}
+      sessionStorage.setItem("aquaformaCheckout",JSON.stringify({product_id:product.id,quantity:Number(fd.get("quantity")||1)}));
+      window.location.assign("checkout.html");
     });
     grid.appendChild(card);
   }

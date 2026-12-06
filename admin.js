@@ -18,7 +18,14 @@ async function api(path,options={}){
   const headers=new Headers(options.headers||{});
   headers.set("Authorization",`Basic ${auth}`);
   if(options.body&&!(options.body instanceof FormData)&&!headers.has("Content-Type"))headers.set("Content-Type","application/json");
-  const response=await fetch(`${API_BASE_URL}${path}`,{...options,headers});
+  let response;
+  const retryable=(options.method||"GET").toUpperCase()==="GET";
+  const maxAttempts=retryable?2:1;
+  for(let attempt=0;attempt<maxAttempts;attempt++){
+    const controller=new AbortController();const timeout=setTimeout(()=>controller.abort(),45000);
+    try{response=await fetch(`${API_BASE_URL}${path}`,{...options,headers,signal:controller.signal});clearTimeout(timeout);break;}
+    catch(error){clearTimeout(timeout);if(attempt===maxAttempts-1){if(error.name==="AbortError")throw new Error("The AquaForma API did not respond within 45 seconds. Check that the Render API service is running and try again.");throw new Error("Cannot reach the AquaForma API. Check the API service URL, Render deployment and CORS settings.");}await new Promise(resolve=>setTimeout(resolve,1800));}
+  }
   const data=await response.json().catch(()=>({}));
   if(response.status===401){logout(false);throw new Error("Your session has expired. Please sign in again.");}
   if(!response.ok)throw new Error(data.detail||"Request failed.");
@@ -105,9 +112,9 @@ function renderPanel(){
   }else if(activeTab==="courses"){
     panel.innerHTML=rows.length?rows.map(x=>recordCard(x.name,`${x.email} · ${x.phone||"No phone"}`,`<p><b>Course:</b> ${esc(x.course)} · <b>Format:</b> ${esc(x.course_format)}</p><p><b>Fee:</b> ${money(x.price_cents,x.currency)}</p><p>${esc(x.message||"No additional message")}</p>`,"courses",x)).join(""):`<p class="admin-empty">No course requests yet.</p>`;
   }else if(activeTab==="invoice_requests"){
-    panel.innerHTML=rows.length?rows.map(x=>recordCard(x.name,`${x.email} · ${x.phone||"No phone"}`,`<p><b>Product:</b> ${esc(x.product_name)} · <b>Quantity:</b> ${x.quantity}</p><p>${esc(x.message||"No additional message")}</p>`,"invoice-requests",x)).join(""):`<p class="admin-empty">No invoice requests yet.</p>`;
+    panel.innerHTML=rows.length?rows.map(x=>recordCard(x.name,`${x.email} · ${x.phone||"No phone"}`,`<p><b>Product:</b> ${esc(x.product_name)} · <b>Quantity:</b> ${x.quantity}</p><p><b>Company:</b> ${esc(x.company_name||"—")} · <b>VAT:</b> ${esc(x.vat_number||"—")}</p><p><b>Billing address:</b> ${esc(x.billing_address||"—")}</p><p>${esc(x.message||"No additional message")}</p>`,"invoice-requests",x)).join(""):`<p class="admin-empty">No invoice requests yet.</p>`;
   }else if(activeTab==="payments"){
-    panel.innerHTML=rows.length?rows.map(x=>`<article class="admin-record"><div class="record-head"><div><span class="record-id">PAYMENT #${x.id} · ${date(x.created_at)}</span><h3>${money(x.amount_total,x.currency)}</h3><p>${esc(x.customer_email)}</p></div><span class="payment-state">${esc(x.status)}</span></div></article>`).join(""):`<p class="admin-empty">No Stripe payments yet.</p>`;
+    panel.innerHTML=rows.length?rows.map(x=>`<article class="admin-record"><div class="record-head"><div><span class="record-id">PAYMENT #${x.id} · ${date(x.created_at)}</span><h3>${money(x.amount_total,x.currency)}</h3><p>${esc(x.customer_name||"Customer")} · ${esc(x.customer_email)}</p><p>Stripe Session: ${esc(x.stripe_session_id||"—")}<br>Payment intent: ${esc(x.stripe_payment_intent||"—")}<br>Related: ${esc(x.related_type||"product")} #${esc(x.related_id||x.product_id||"—")}<br>Paid: ${date(x.paid_at)}</p></div><span class="payment-state">${esc(x.status)}</span></div></article>`).join(""):`<p class="admin-empty">No Stripe payments yet.</p>`;
   }else if(activeTab==="enquiries"){
     panel.innerHTML=rows.length?rows.map(x=>recordCard(x.name,`${x.email} · ${x.country||"Location not provided"}`,`<p><b>Type:</b> ${esc(x.project_type)} · <b>Language:</b> ${esc(x.language)}</p><p>${esc(x.message).replace(/\n/g,"<br>")}</p>`,"enquiries",x)).join(""):`<p class="admin-empty">No general enquiries yet.</p>`;
   }
