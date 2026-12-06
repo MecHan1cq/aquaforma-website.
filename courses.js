@@ -23,7 +23,7 @@ courseForm.addEventListener("submit",async event=>{
     const data=await response.json().catch(()=>({}));
     if(!response.ok)throw new Error(data.detail||"Could not send request.");
     courseForm.reset();updateCoursePrice();
-    statusBox.textContent=`Request #${data.id} received. AquaForma will contact you with availability and invoice details.`;
+    statusBox.textContent=`Request #${data.id} received. AQUARIUS INFINITY.COM will contact you with availability and invoice details.`;
     statusBox.className="form-status success";
   }catch(error){statusBox.textContent=error.message;statusBox.className="form-status error";}
   finally{button.disabled=false;button.textContent="Request course details ↗";}

@@ -13,9 +13,9 @@ function renderProducts(){
     const onlineAllowed=shopData.stripe_enabled&&product.price_cents<=shopData.online_payment_limit_cents;
     const card=document.createElement("article");card.className="product-card";
     card.innerHTML=`
-      <div class="product-art"><span>AQUAFORMA</span><small>WATER ARCHITECTURE</small></div>
+      <div class="product-art"><span>AQUARIUS INFINITY.COM</span><small>WATER ARCHITECTURE</small></div>
       <div class="product-card-body">
-        <span class="kicker">AQUAFORMA PRODUCT</span><h2>${esc(product.name)}</h2>
+        <span class="kicker">AQUARIUS INFINITY.COM PRODUCT</span><h2>${esc(product.name)}</h2>
         <p>${esc(product.description)}</p><div class="product-price">${money(product.price_cents,product.currency)}</div>
         <form class="product-action-form" data-product-id="${product.id}">
           <label>Email for order<input type="email" name="email" required maxlength="254" placeholder="name@example.com"></label>
@@ -61,7 +61,7 @@ function renderProducts(){
     form.addEventListener("submit",event=>{
       event.preventDefault();
       const fd=new FormData(form);
-      sessionStorage.setItem("aquaformaCheckout",JSON.stringify({product_id:product.id,quantity:Number(fd.get("quantity")||1)}));
+      sessionStorage.setItem("AQUARIUS INFINITY.COMCheckout",JSON.stringify({product_id:product.id,quantity:Number(fd.get("quantity")||1)}));
       window.location.assign("checkout.html");
     });
     grid.appendChild(card);
@@ -74,7 +74,7 @@ async function loadProducts(){
     shopData=await response.json();
     notice.textContent=shopData.stripe_enabled?"Secure Stripe checkout is configured for eligible small payments.":"Stripe keys have not been connected yet. You can still request an invoice.";
     renderProducts();
-    if(params.get("payment")==="success")notice.textContent="Stripe has returned you to AquaForma. Payment confirmation is updated after Stripe sends its secure webhook.";
+    if(params.get("payment")==="success")notice.textContent="Stripe has returned you to AQUARIUS INFINITY.COM. Payment confirmation is updated after Stripe sends its secure webhook.";
     if(params.get("payment")==="cancelled")notice.textContent="Checkout was cancelled. You can try again or request an invoice.";
   }catch(error){notice.textContent=error.message;empty.hidden=false;}
 }
